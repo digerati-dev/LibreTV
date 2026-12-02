@@ -265,7 +265,7 @@ export async function onRequest(context) {
             // 尝试传递一些原始请求的头信息
             'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
             // 尝试设置 Referer 为目标网站的域名，或者传递原始 Referer
-            'Referer': request.headers.get('Referer') || new URL(targetUrl).origin
+            'Referer': (/(^|\.)douban(io)?\.com$/i.test(new URL(targetUrl).hostname) ? 'https://movie.douban.com/' : (request.headers.get('Referer') || new URL(targetUrl).origin))
         });
 
         try {
@@ -513,6 +513,32 @@ export async function onRequest(context) {
         // SSRF 防护：拒绝内网/保留地址（Cloudflare Workers 无 dns 模块，采用启发式拦截）
         if (isBlockedTarget(targetUrl)) {
             return createResponse("不允许访问私有/保留网络地址", 403);
+        }
+
+        // --- 豆瓣封面图：以二进制直通 + 豆瓣 Referer（修复 418 防盗链，并避免图片被当作文本而损坏）---
+        try {
+            const imgHost = new URL(targetUrl).hostname;
+            if (/(^|\.)doubanio\.com$/i.test(imgHost)) {
+                const imgResp = await fetch(targetUrl, {
+                    headers: {
+                        'User-Agent': USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)],
+                        'Referer': 'https://movie.douban.com/',
+                        'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8'
+                    },
+                    redirect: 'follow',
+                    cf: { cacheEverything: true, cacheTtl: CACHE_TTL }
+                });
+                if (!imgResp.ok) {
+                    return createResponse(`豆瓣图片请求失败: ${imgResp.status}`, imgResp.status);
+                }
+                const imgHeaders = new Headers();
+                imgHeaders.set('Content-Type', imgResp.headers.get('Content-Type') || 'image/jpeg');
+                imgHeaders.set('Cache-Control', `public, max-age=${CACHE_TTL}`);
+                imgHeaders.set('Access-Control-Allow-Origin', '*');
+                return new Response(imgResp.body, { status: 200, headers: imgHeaders });
+            }
+        } catch (imgErr) {
+            logDebug(`豆瓣图片处理失败，回退到通用逻辑: ${imgErr.message}`);
         }
 
         // --- 缓存检查 (KV) ---
